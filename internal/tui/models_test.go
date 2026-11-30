@@ -70,7 +70,7 @@ func mustLoad(t *testing.T, m *model) *config.Config {
 	return cfg
 }
 
-func TestConnectionsAddFlowFormPickerSaveConnect(t *testing.T) {
+func TestConnectionsAddFlowSavesAllModelsAndConnects(t *testing.T) {
 	m, sel := panelModel(t)
 	p := m.panel
 	if len(p.rows) != 0 || !strings.Contains(panelText(m), "No connections yet") {
@@ -154,34 +154,19 @@ func TestConnectionsAddFlowFormPickerSaveConnect(t *testing.T) {
 	}
 	_ = f.focusID("fetch")
 	typeKeys(m, "enter")
-	m.Update(modelsFetchedMsg{ids: []string{"llama3.1", "qwen2.5-coder", "deepseek-r1"}})
-	if p.mode != pmPick || len(p.visible) != 3 {
-		t.Fatalf("pick mode: %v visible=%v", p.mode, p.visible)
-	}
-	// Typing filters; space and enter both tick; the cursor walks onto Confirm.
-	typeText(m, "e")
-	if strings.Join(p.visible, ",") != "qwen2.5-coder,deepseek-r1" {
-		t.Fatalf("filter = %v", p.visible)
-	}
-	typeKeys(m, "space", "down", "enter")
-	if p.countPicked() != 2 {
-		t.Fatalf("picked = %d", p.countPicked())
-	}
-	typeKeys(m, "down")
-	if p.pick != len(p.visible) || !strings.Contains(panelText(m), "›   Confirm  ") {
-		t.Fatalf("cursor not on Confirm: pick=%d\n%s", p.pick, panelText(m))
-	}
-	_, cmd := m.Update(key("enter"))
+	// Other servers add every advertised model, without a checklist or an
+	// extra confirmation, and schedule discovery independently of connecting.
+	_, cmd := m.Update(modelsFetchedMsg{ids: []string{"llama3.1", "qwen2.5-coder", "deepseek-r1"}})
 
 	cfg := mustLoad(t, m)
 	conn, ok := cfg.Connections["ollama"]
-	if !ok || conn.Kind != config.KindLLMServer || conn.BaseURL != "http://localhost:11434/v1" || conn.APIKey != "sk-secret-123" || len(conn.Models) != 2 {
+	if !ok || conn.Kind != config.KindLLMServer || conn.BaseURL != "http://localhost:11434/v1" || conn.APIKey != "sk-secret-123" || len(conn.Models) != 3 {
 		t.Fatalf("saved connection = %+v", conn)
 	}
-	if conn.Models[0].ID != "qwen2.5-coder" || conn.Models[1].ID != "deepseek-r1" {
+	if conn.Models[0].ID != "llama3.1" || conn.Models[1].ID != "qwen2.5-coder" || conn.Models[2].ID != "deepseek-r1" {
 		t.Fatalf("models = %+v", conn.Models)
 	}
-	if cfg.Default != "ollama/qwen2.5-coder" {
+	if cfg.Default != "ollama/llama3.1" {
 		t.Fatalf("default = %q", cfg.Default)
 	}
 	if st, err := os.Stat(m.o.ConfigPath); err != nil || st.Mode().Perm() != 0o600 {
@@ -191,7 +176,7 @@ func TestConnectionsAddFlowFormPickerSaveConnect(t *testing.T) {
 		t.Fatal("panel kept the draft after saving")
 	}
 	// Nothing was connected, so the panel dials the first model.
-	if p.mode != pmBusy || !strings.Contains(p.busy, "connecting to ollama/qwen2.5-coder") || p.busyConn != "ollama" {
+	if p.mode != pmBusy || !strings.Contains(p.busy, "connecting to ollama/llama3.1") || p.busyConn != "ollama" {
 		t.Fatalf("connect not started: mode=%v busy=%q", p.mode, p.busy)
 	}
 	if !strings.Contains(panelText(m), "◌ connecting") {
@@ -203,7 +188,7 @@ func TestConnectionsAddFlowFormPickerSaveConnect(t *testing.T) {
 			connected = &c
 		}
 	}
-	if connected == nil || *sel != "ollama/qwen2.5-coder" {
+	if connected == nil || *sel != "ollama/llama3.1" {
 		t.Fatalf("connect cmd did not dial: sel=%q", *sel)
 	}
 	m.Update(*connected)
@@ -216,7 +201,7 @@ func TestConnectionsAddFlowFormPickerSaveConnect(t *testing.T) {
 			t.Fatalf("list missing %q:\n%s", want, text)
 		}
 	}
-	if len(p.rows) != 3 {
+	if len(p.rows) != 4 {
 		t.Fatalf("rows = %d", len(p.rows))
 	}
 }

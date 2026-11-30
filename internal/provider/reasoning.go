@@ -26,9 +26,15 @@ func ReasoningControls(ref config.ModelRef) (levels []string, defaultLevel, sour
 		}
 		return levels, ref.Model.ReasoningDefault, "model configuration / discovery"
 	}
+	if ref.Model.ReasoningChecked {
+		return nil, "", "no controls confirmed · provider default"
+	}
 	switch ref.Compat().Thinking {
 	case config.ThinkingQwen, config.ThinkingQwenChatTemplate, config.ThinkingDeepSeek:
 		return []string{"off", "on"}, "", "configured thinking protocol"
+	}
+	if ref.Model.ReasoningRefreshAfter > 0 {
+		return nil, "", "discovery unavailable · retries automatically"
 	}
 	return nil, "", "capabilities not advertised"
 }

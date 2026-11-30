@@ -166,6 +166,7 @@ func (m *model) compactDone(msg compactDoneMsg) tea.Cmd {
 	m.disarmConfirmation()
 	m.running = false
 	m.compacting = false
+	m.finishPendingReasoning()
 	m.refreshPendingPalette()
 	m.cancel = nil
 	m.status = ""
@@ -180,7 +181,7 @@ func (m *model) compactDone(msg compactDoneMsg) tea.Cmd {
 	if m.session != nil && (msg.err != nil || m.runStopped) {
 		m.session.QueuePaused = true
 	}
-	return tea.Batch(m.finishPromptAction(), m.startQueued(false))
+	return tea.Batch(m.finishPromptAction(), m.startQueued(false), m.refreshReasoning(""))
 }
 
 // learnedContextWindow reports a window the agent picked up from an

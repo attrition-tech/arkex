@@ -92,7 +92,7 @@ var (
 	knownTop        = []string{"version", "connections", "profiles", "default", "permissions", "ui", "sandbox"}
 	knownConnection = []string{"name", "kind", "subscription", "api", "baseUrl", "apiKey", "headers", "compat", "models", "disabled", "headerTimeout", "idleTimeout"}
 	knownKinds      = []string{string(KindLLMServer), string(KindSubscription)}
-	knownModel      = []string{"id", "name", "reasoning", "reasoningLevels", "reasoningDefault", "reasoningChecked", "contextWindow", "maxTokens", "cost", "compat", "disabled"}
+	knownModel      = []string{"id", "name", "reasoning", "reasoningLevels", "reasoningDefault", "reasoningChecked", "reasoningRefreshAfter", "reasoningFingerprint", "contextWindow", "maxTokens", "cost", "compat", "disabled"}
 	knownCompat     = []string{"thinking", "extraBody"}
 	knownCost       = []string{"input", "output", "cacheRead", "cacheWrite"}
 	knownProfile    = []string{"model", "thinking"}

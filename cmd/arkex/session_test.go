@@ -17,6 +17,22 @@ import (
 	"github.com/attrition-tech/arkex/internal/session"
 )
 
+// The CLI's automatic, non-streaming discovery requests have their own
+// responses; they must not consume a scripted conversation turn or its usage.
+func serveReasoningDiscovery(w http.ResponseWriter, body map[string]any) bool {
+	if body["stream"] == true {
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if effort, ok := body["reasoning_effort"]; ok && effort != "low" && effort != "high" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprint(w, `{"error":{"message":"Invalid reasoning_effort","param":"reasoning_effort"}}`)
+	} else {
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}
+	return true
+}
+
 func TestPrintResumeUsesSavedModelUnlessOverridden(t *testing.T) {
 	for _, override := range []string{"", "local/b:low"} {
 		t.Run("override="+override, func(t *testing.T) {
@@ -34,6 +50,9 @@ func TestPrintResumeUsesSavedModelUnlessOverridden(t *testing.T) {
 				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)
+					return
+				}
+				if serveReasoningDiscovery(w, body) {
 					return
 				}
 				requests <- body
@@ -81,6 +100,11 @@ func TestPrintAndJSONResumeAccumulateUsage(t *testing.T) {
 	cwd := t.TempDir()
 	t.Chdir(cwd)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if serveReasoningDiscovery(w, body) {
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"}}]}\n\ndata: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":6,\"total_tokens\":23}}\n\ndata: [DONE]\n\n")
 	}))
@@ -125,6 +149,11 @@ func TestPrintResumeRecoversArchivedHistoryThroughTools(t *testing.T) {
 				var body json.RawMessage
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)
+					return
+				}
+				var request map[string]any
+				_ = json.Unmarshal(body, &request)
+				if serveReasoningDiscovery(w, request) {
 					return
 				}
 				requests <- string(body)

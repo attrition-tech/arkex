@@ -105,13 +105,16 @@ type Model struct {
 	// "on" only when supported. Empty means capabilities are unknown.
 	ReasoningLevels  []string `json:"reasoningLevels,omitempty"`
 	ReasoningDefault string   `json:"reasoningDefault,omitempty"`
-	// ReasoningChecked distinguishes an opt-in request-validation check
-	// from manual/catalog metadata. It does not verify model behavior.
-	ReasoningChecked bool   `json:"reasoningChecked,omitempty"`
-	ContextWindow    int    `json:"contextWindow,omitempty"`
-	MaxTokens        int    `json:"maxTokens,omitempty"`
-	Cost             *Cost  `json:"cost,omitempty"`
-	Compat           Compat `json:"compat,omitempty"`
+	// ReasoningChecked records completed request validation, including an
+	// inconclusive result with no levels. It does not verify model behavior.
+	ReasoningChecked bool `json:"reasoningChecked,omitempty"`
+	// Automatic discovery is cached per model and request configuration.
+	ReasoningRefreshAfter int64  `json:"reasoningRefreshAfter,omitempty"`
+	ReasoningFingerprint  string `json:"reasoningFingerprint,omitempty"`
+	ContextWindow         int    `json:"contextWindow,omitempty"`
+	MaxTokens             int    `json:"maxTokens,omitempty"`
+	Cost                  *Cost  `json:"cost,omitempty"`
+	Compat                Compat `json:"compat,omitempty"`
 	// Disabled keeps the entry in the file but hides it from selection.
 	Disabled bool `json:"disabled,omitempty"`
 }
@@ -272,7 +275,7 @@ func Load(cwd string) (*Config, error) {
 }
 
 func readInto(path string, cfg *Config) error {
-	part, err := readPart(path)
+	part, err := Read(path)
 	if err != nil || part == nil {
 		return err
 	}
@@ -287,7 +290,7 @@ func readInto(path string, cfg *Config) error {
 // credentials, run "!commands", and choose where tokens are sent) or loosen
 // a permission the global config denies.
 func readProjectInto(path string, cfg *Config) error {
-	part, err := readPart(path)
+	part, err := Read(path)
 	if err != nil || part == nil {
 		return err
 	}
@@ -304,8 +307,9 @@ func readProjectInto(path string, cfg *Config) error {
 	return nil
 }
 
-// readPart decodes one config file; a missing file yields nil, nil.
-func readPart(path string) (*Config, error) {
+// Read decodes one config file without merging project settings or resolving
+// credentials. A missing file yields nil, nil.
+func Read(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

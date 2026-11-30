@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -113,6 +114,10 @@ func TestSetThinkingToggle(t *testing.T) {
 		}
 		if err := m.SetThinking("high"); err == nil {
 			t.Fatal("toggle-only model accepted effort")
+		}
+		m.Ref.Model.ReasoningRefreshAfter = time.Now().Add(15 * time.Minute).Unix()
+		if err := m.SetThinking("on"); err != nil {
+			t.Fatal("a discovery failure removed configured toggle controls", err)
 		}
 	}
 }
@@ -304,5 +309,187 @@ func TestReasoningCheckFailureDiscardsPartialResults(t *testing.T) {
 		if len(got.Levels) != 0 || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) || requests.Load() > 1 {
 			t.Fatalf("cancellation/deadline escaped: %+v, %v", got, err)
 		}
+	}
+}
+
+func TestReasoningRefreshCachesPerModelAndInvalidatesSettings(t *testing.T) {
+	var requests atomic.Int32
+	var unavailable atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if unavailable.Load() {
+			checkReply(w, 429, "SECRET")
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["model"] == "strict" {
+			if effort, exists := body["reasoning_effort"]; exists && effort != "low" && effort != "max" {
+				checkReply(w, 422, "reasoning_effort")
+				return
+			}
+		}
+		checkReply(w, 200, "") // the other model deliberately accepts invalid values
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "config.json")
+	conn := config.Connection{Kind: config.KindLLMServer, BaseURL: server.URL + "/v1", Models: []config.Model{
+		{ID: "strict"}, {ID: "permissive", Compat: config.Compat{Thinking: config.ThinkingQwen}}, {ID: "disabled", Disabled: true},
+	}}
+	if err := config.SaveConnection(path, "server", conn, "server/permissive"); err != nil {
+		t.Fatal(err)
+	}
+	refresh := func() error { return RefreshReasoning(t.Context(), path, "server", "", nil) }
+	load := func() *config.Config {
+		t.Helper()
+		cfg, err := config.Read(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	if err := refresh(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := load()
+	a, _ := cfg.Resolve("server/strict")
+	b, _ := cfg.Resolve("server/permissive")
+	if !slices.Equal(a.Model.ReasoningLevels, []string{"low", "max"}) || a.Model.Compat.Thinking != config.ThinkingReasoningEffort || !a.Model.ReasoningChecked {
+		t.Fatalf("strict capabilities not discovered: %+v", a.Model)
+	}
+	if levels, _, _ := ReasoningControls(b); len(levels) != 0 || !b.Model.ReasoningChecked {
+		t.Fatal("inconclusive discovery invented controls from the model's old preset")
+	}
+	if cfg.Default != "server/permissive" || cfg.Connections["server"].Models[2].ReasoningRefreshAfter != 0 {
+		t.Fatal("discovery changed default selection or probed disabled models")
+	}
+	if remaining := time.Until(time.Unix(a.Model.ReasoningRefreshAfter, 0)); remaining < 23*time.Hour || remaining > 24*time.Hour {
+		t.Fatalf("wrong success TTL: %s", remaining)
+	}
+	count := requests.Load()
+	if err := refresh(); err != nil || requests.Load() != count {
+		t.Fatal("fresh cache sent requests", err)
+	}
+	// Expire only one model: its sibling's cache remains valid. A failed
+	// refresh retains known choices and backs off for the entire connection.
+	expired := a.Model
+	expired.ReasoningRefreshAfter = time.Now().Add(-time.Second).Unix()
+	if err := config.SaveReasoning(path, a, expired); err != nil {
+		t.Fatal(err)
+	}
+	unavailable.Store(true)
+	if err := refresh(); err == nil || strings.Contains(err.Error(), "SECRET") || requests.Load() != count+1 {
+		t.Fatal("rate limit did not stop discovery safely", err)
+	}
+	a, _ = load().Resolve("server/strict")
+	if !slices.Equal(a.Model.ReasoningLevels, []string{"low", "max"}) || !a.Model.ReasoningChecked {
+		t.Fatal("failure replaced the usable cache")
+	}
+	if remaining := time.Until(time.Unix(a.Model.ReasoningRefreshAfter, 0)); remaining < 14*time.Minute || remaining > 15*time.Minute {
+		t.Fatalf("wrong retry backoff: %s", remaining)
+	}
+	if err := refresh(); err != nil || requests.Load() != count+1 {
+		t.Fatal("failure retried during backoff", err)
+	}
+	// Credential edits invalidate both models even during backoff. A rate
+	// limit on the first model must not trigger another probe for its sibling.
+	conn = load().Connections["server"]
+	conn.APIKey = "replacement-test-key"
+	if err := config.SaveConnection(path, "server", conn, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := refresh(); err == nil || requests.Load() != count+2 {
+		t.Fatal("changed credentials did not invalidate the cache, or hammered a failing server", err)
+	}
+	if err := refresh(); err != nil || requests.Load() != count+2 {
+		t.Fatal("connection failure failed to back off the sibling", err)
+	}
+	unavailable.Store(false)
+	conn = load().Connections["server"]
+	conn.Headers = map[string]string{"X-Route": "new-deployment"}
+	if err := config.SaveConnection(path, "server", conn, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := refresh(); err != nil || requests.Load() <= count+2 {
+		t.Fatal("changed headers did not invalidate discovery", err)
+	}
+}
+
+func TestReasoningRefreshSerializesAndRejectsStaleResults(t *testing.T) {
+	for _, change := range []string{"none", "edit", "delete", "cancel", "disable sibling"} {
+		t.Run(change, func(t *testing.T) {
+			var requests atomic.Int32
+			started, release := make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					close(started)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				}
+				checkReply(w, 200, "")
+			}))
+			defer server.Close()
+			path := filepath.Join(t.TempDir(), "config.json")
+			conn := config.Connection{Kind: config.KindLLMServer, BaseURL: server.URL + "/v1", Models: []config.Model{{ID: "a"}, {ID: "b"}}}
+			if err := config.SaveConnection(path, "server", conn, "server/a"); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			modelID := "a"
+			if change == "disable sibling" {
+				modelID = ""
+			}
+			go func() { done <- RefreshReasoning(ctx, path, "server", modelID, nil) }()
+			<-started
+			// A second process/session neither duplicates probes nor waits for
+			// the first model's potentially long-running inference.
+			if err := RefreshReasoning(t.Context(), path, "server", "a", nil); err != nil || requests.Load() != 1 {
+				t.Error("duplicate discovery escaped the lock", err)
+			}
+			switch change {
+			case "edit":
+				conn.BaseURL = "https://replacement.invalid/v1"
+				if err := config.SaveConnection(path, "server", conn, ""); err != nil {
+					t.Fatal(err)
+				}
+			case "delete":
+				if err := config.RemoveConnection(path, "server"); err != nil {
+					t.Fatal(err)
+				}
+			case "cancel":
+				cancel()
+			case "disable sibling":
+				if err := config.SetDisabled(path, "server", "b", true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(release)
+			err := <-done
+			success := change == "none" || change == "disable sibling"
+			if success != (err == nil) {
+				t.Fatalf("change %s: unexpected result %v", change, err)
+			}
+			cfg, err := config.Read(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, exists := cfg.Connections["server"]
+			if change == "delete" {
+				if exists {
+					t.Fatal("discovery resurrected a deleted connection")
+				}
+				return
+			}
+			if current.BaseURL != conn.BaseURL || current.Models[1].ReasoningRefreshAfter != 0 {
+				t.Fatal("discovery changed an edited endpoint or an unrequested sibling")
+			}
+			if success != current.Models[0].ReasoningChecked {
+				t.Fatal("stale or cancelled results were persisted")
+			}
+		})
 	}
 }

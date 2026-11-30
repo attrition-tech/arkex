@@ -160,7 +160,7 @@ func runRoot(ctx context.Context, f rootFlags, args []string) error {
 
 	// connect resolves a selector against a fresh config read and builds a
 	// ready agent. The TUI calls it again when the user switches models.
-	connect := func(ctx context.Context, selector string) (*agent.Agent, config.ModelRef, error) {
+	connect := func(ctx context.Context, selector string, discover bool) (*agent.Agent, config.ModelRef, error) {
 		cfg, err := config.Load(cwd)
 		if err != nil {
 			return nil, config.ModelRef{}, err
@@ -171,6 +171,24 @@ func runRoot(ctx context.Context, f rootFlags, args []string) error {
 		ref, err := cfg.Resolve(selector)
 		if err != nil {
 			return nil, config.ModelRef{}, err
+		}
+		// One-shot calls refresh only their selected model before inference.
+		// The TUI instead refreshes the whole connection in the background.
+		if discover && provider.ReasoningRefreshDue(ref) {
+			if err := provider.RefreshReasoning(ctx, configPath, ref.ConnID, ref.Model.ID, nil); err != nil {
+				if ctx.Err() != nil {
+					return nil, config.ModelRef{}, ctx.Err()
+				}
+				fmt.Fprintln(os.Stderr, "Reasoning discovery unavailable; keeping settings and retrying later.")
+			}
+			cfg, err = config.Load(cwd)
+			if err != nil {
+				return nil, config.ModelRef{}, err
+			}
+			ref, err = cfg.Resolve(selector)
+			if err != nil {
+				return nil, config.ModelRef{}, err
+			}
 		}
 		model, err := provider.Open(ctx, ref, nil)
 		if err != nil {
@@ -230,7 +248,7 @@ func runRoot(ctx context.Context, f rootFlags, args []string) error {
 				}
 			}
 		}
-		ag, ref, err := connect(ctx, selector)
+		ag, ref, err := connect(ctx, selector, true)
 		if err != nil {
 			if errors.Is(err, errNoConnections) {
 				return fmt.Errorf("%w; run `arkex` and press a in the Connections panel, or `arkex config init`", err)
@@ -309,7 +327,7 @@ func runRoot(ctx context.Context, f rootFlags, args []string) error {
 		ConfigPath:  configPath,
 		UserAgent:   provider.UserAgent,
 		Connect: func(ctx context.Context, selector string) (tui.Connection, error) {
-			ag, ref, err := connect(ctx, selector)
+			ag, ref, err := connect(ctx, selector, false)
 			if err != nil {
 				return tui.Connection{}, err
 			}
@@ -325,7 +343,7 @@ func runRoot(ctx context.Context, f rootFlags, args []string) error {
 		cleanup = !errors.Is(err, tui.ErrRunStillActive)
 		return err
 	}
-	if ag, ref, err := connect(ctx, f.model); err == nil {
+	if ag, ref, err := connect(ctx, f.model, false); err == nil {
 		opts.Connection = tui.Connection{Agent: ag, Name: displayName(ref)}
 	} else if f.model != "" {
 		return err // an explicit --model that does not work is a hard error

@@ -25,7 +25,9 @@ func TestCLIScratchWriteBashAndCleanup(t *testing.T) {
 		step := 0
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
-				Messages []struct {
+				Stream          bool
+				ReasoningEffort string `json:"reasoning_effort"`
+				Messages        []struct {
 					Role    string
 					Content json.RawMessage
 				}
@@ -33,6 +35,14 @@ func TestCLIScratchWriteBashAndCleanup(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
 				w.WriteHeader(500)
+				return
+			}
+			if !body.Stream {
+				request := map[string]any{}
+				if body.ReasoningEffort != "" {
+					request["reasoning_effort"] = body.ReasoningEffort
+				}
+				serveReasoningDiscovery(w, request)
 				return
 			}
 			var system string

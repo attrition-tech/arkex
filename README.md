@@ -64,8 +64,10 @@ curl -fsSL https://get.arkex.dev/install.sh | sh -s -- --fresh --yes
 Run `arkex` in your project and open `/connections`. There are two kinds:
 
 - **LLM server → Other:** enter an OpenAI-compatible base URL and an API key if
-  your server requires one, then fetch or enter model IDs. This covers local,
-  private and hosted endpoints without vendor-specific presets.
+  your server requires one. **Add connection** imports all returned model IDs
+  and discovers their reasoning options automatically. Servers without a model
+  list still allow entering IDs. This covers local, private and hosted endpoints
+  without vendor-specific presets.
 - **Subscription → ChatGPT:** sign in through the browser and choose a model
   available to your account.
 
@@ -104,18 +106,34 @@ and **15 minutes waiting for stream bytes**. Heartbeats count as activity. There
 is no total-generation deadline, so an active long response can finish. Override
 these per connection with positive Go duration strings such as
 `"headerTimeout": "2m"` and `"idleTimeout": "5m"`; `arkex config check` validates
-them. Compaction and explicit connection/reasoning checks keep their own limits.
+them. Compaction, connection tests and reasoning discovery keep their own limits.
 
-### Check reasoning on a custom server
+### Automatic reasoning options on a custom server
 
-While idle, open **Reasoning effort** (`/effort`) and choose **Check reasoning…**.
-The explicit check uses the selected model's configured endpoint, key and headers.
-It sends only a synthetic prompt, never conversation history, attachments or tools.
-It tries the configured reasoning format first, then other formats Arkex supports,
-preferring effort levels over a toggle-only result. It is not automatic discovery
-and can incur provider charges: at most 35 requests, each requesting 64 output
-tokens, with a 15-second request timeout and a three-minute overall limit.
-There are no retries or redirects; Esc cancels the check.
+Arkex checks every enabled model saved on an **LLM server** connection and saves
+its available effort/toggle choices automatically. `/effort` only selects an
+effort; there is no check, preview or apply workflow. ChatGPT continues to use
+its account catalog rather than synthetic checks.
+
+Discovery runs in the background when adding/editing a connection, opening or
+resuming a session, switching models, and after turns. Results are cached per
+model for **24 hours**; failures retain previous settings and defer another
+attempt for **15 minutes**, at the next boundary. Changed endpoint, credential
+configuration, headers or controls invalidate that cache. Disabled entries are
+not checked. Concurrent Arkex processes share the cache and do not duplicate
+an in-progress check. Quitting cancels background work.
+
+Noninteractive calls refresh only their selected model before inference when
+its cache is stale. This can delay a first call; subsequent calls reuse the
+cache. Discovery failure does not prevent using the connection.
+
+Checks use the configured endpoint, key and headers and send only a synthetic
+prompt, never history, attachments or tools. They can incur provider charges:
+at most **35 requests per model**, each requesting **64 output tokens**, with a
+15-second request timeout and a three-minute limit per model. Models are checked
+sequentially; there are no HTTP retries or redirects. The configured reasoning
+format is tried first, then other formats Arkex supports, preferring effort
+levels over toggle-only results.
 
 Choices are reported as **accepted by server** only when valid settings are
 accepted and a deliberately invalid control is rejected with a relevant validation
@@ -125,14 +143,14 @@ reasons more than Low. Authentication, rate-limit and transport failures discard
 partial results. Fixed request/control overrides in `compat.extraBody` block the
 check rather than being silently removed.
 
-Review the result and choose **Use these options for this model** to save its
-`reasoningLevels`, `compat.thinking` and `reasoningChecked` marker. This replaces
-only that model's controls and resets the current session's effort to Default;
-history, other models and the configured default selector stay unchanged.
-Nothing is saved before this action. Later configuration edits prevent saving a
-stale check. You can still configure levels manually; clear `reasoningChecked`
-when replacing checked levels by hand. A check does not discover the server's
-default effort.
+An inconclusive result offers only **Default**, not guessed controls. **Default**
+leaves effort to the provider; checking cannot discover its default effort.
+Refreshed options apply only while idle, never during an active run. A valid
+session choice is retained; a choice no longer offered falls back to Default
+with a notice. Saved sessions with an unavailable effort still require choosing
+a replacement when resuming. Discovery preserves history, the default model,
+other model metadata and unknown config keys. Edits/deletions prevent stale
+results from overwriting newer settings. No data wipe or migration is needed.
 
 ### Sign in with ChatGPT
 

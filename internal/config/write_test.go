@@ -204,7 +204,7 @@ func TestUpdateConnectionRename(t *testing.T) {
 	}
 }
 
-func TestSaveCheckedReasoningPreservesMetadataAndRejectsStale(t *testing.T) {
+func TestSaveReasoningPreservesMetadataAndRejectsStale(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	t.Setenv("ARKEX_HOME", filepath.Dir(path))
 	data := []byte(`{"version":4,"default":"server/b","profiles":{"fast":{"model":"server/b"}},"connections":{"server":{"kind":"llm-server","api":"openai-compat","baseUrl":"https://example.com/v1","futureConnectionKey":true,"models":[{"id":"a","contextWindow":10000,"compat":{"extraBody":{"temperature":0.2},"futureCompatKey":true},"futureModelKey":"keep"},{"id":"b","reasoningLevels":["high"]}]}}}`)
@@ -221,8 +221,11 @@ func TestSaveCheckedReasoningPreservesMetadataAndRejectsStale(t *testing.T) {
 	}
 	checked := ref.Model
 	checked.ReasoningLevels = []string{"low", "max"}
+	checked.ReasoningChecked = true
+	checked.ReasoningRefreshAfter = 2000000000
+	checked.ReasoningFingerprint = "discovery-fingerprint"
 	checked.Compat.Thinking = ThinkingReasoningEffort
-	if err := SaveCheckedReasoning(path, ref, checked); err != nil {
+	if err := SaveReasoning(path, ref, checked); err != nil {
 		t.Fatal(err)
 	}
 	after, err := Load("")
@@ -233,7 +236,7 @@ func TestSaveCheckedReasoningPreservesMetadataAndRejectsStale(t *testing.T) {
 		t.Fatal("checked reasoning changed the default, profiles or sibling")
 	}
 	got := after.Connections["server"].Models[0]
-	if !got.ReasoningChecked || !reflect.DeepEqual(got.ReasoningLevels, []string{"low", "max"}) || got.ContextWindow != 10000 || got.Compat.ExtraBody["temperature"] != .2 {
+	if !got.ReasoningChecked || !reflect.DeepEqual(got.ReasoningLevels, []string{"low", "max"}) || got.ContextWindow != 10000 || got.Compat.ExtraBody["temperature"] != .2 || got.ReasoningRefreshAfter != checked.ReasoningRefreshAfter || got.ReasoningFingerprint != checked.ReasoningFingerprint {
 		t.Fatalf("wrong checked metadata: %+v", got)
 	}
 	// Learning a context limit does not change the request controls and must
@@ -245,7 +248,7 @@ func TestSaveCheckedReasoningPreservesMetadataAndRejectsStale(t *testing.T) {
 	if err := SetContextWindow(path, "server", "a", 16000); err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveCheckedReasoning(path, fresh, fresh.Model); err != nil {
+	if err := SaveReasoning(path, fresh, fresh.Model); err != nil {
 		t.Fatal(err)
 	}
 	updated, err := Load("")
@@ -259,7 +262,7 @@ func TestSaveCheckedReasoningPreservesMetadataAndRejectsStale(t *testing.T) {
 		}
 	}
 	// The original snapshot must not overwrite controls saved since its check.
-	if err := SaveCheckedReasoning(path, ref, checked); err == nil {
+	if err := SaveReasoning(path, ref, checked); err == nil {
 		t.Fatal("stale checked settings were saved")
 	}
 	unchanged, _ := os.ReadFile(path)

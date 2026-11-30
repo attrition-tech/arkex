@@ -84,6 +84,9 @@ func Run(ctx context.Context, o Options) (err error) {
 		for _, job := range m.titles {
 			job.cancel()
 		}
+		for _, job := range m.reasoningJobs {
+			job.cancel()
+		}
 		if m.pal != nil && m.pal.cancel != nil {
 			m.pal.cancel()
 		}
@@ -313,6 +316,9 @@ type model struct {
 	editAfterStop  int
 	removeOnStop   int
 	scrollHover    bool // pointer over the floating jump-to-latest control
+
+	reasoningJobs    map[string]*reasoningJob
+	pendingReasoning []reasoningUpdatedMsg
 }
 
 func newModel(o Options) *model {
@@ -381,7 +387,9 @@ func newBlock(kind blockKind, text string) *block {
 	return b
 }
 
-func (m *model) Init() tea.Cmd { return tea.Batch(m.startupCmd, m.flashTimer()) }
+func (m *model) Init() tea.Cmd {
+	return tea.Batch(m.startupCmd, m.flashTimer(), m.refreshReasoning(""))
+}
 
 func (m *model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 	if m.inboxSaving {
@@ -392,7 +400,7 @@ func (m *model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 				m.inboxDeferred = append(m.inboxDeferred, msg)
 				return m, nil
 			}
-		case tea.PasteMsg, tea.MouseMsg, approvalMsg, shellDoneMsg, runDoneMsg, compactDoneMsg, sessionTitleMsg, sessionConnectedMsg, reasoningCheckedMsg:
+		case tea.PasteMsg, tea.MouseMsg, approvalMsg, shellDoneMsg, runDoneMsg, compactDoneMsg, sessionTitleMsg, sessionConnectedMsg, reasoningUpdatedMsg, reasoningDoneMsg:
 			m.inboxDeferred = append(m.inboxDeferred, msg)
 			return m, nil
 		}
@@ -592,6 +600,7 @@ func (m *model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		m.retry = nil
 		m.runDuration = time.Since(m.startedAt)
 		m.running = false
+		m.finishPendingReasoning()
 		m.refreshPendingPalette()
 		m.cancel = nil
 		m.step = 0
@@ -621,13 +630,19 @@ func (m *model) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		if msg.err == nil {
 			title = m.automaticTitle()
 		}
-		return m, tea.Batch(m.finishPromptAction(), bell, title, m.startQueued(false))
+		return m, tea.Batch(m.finishPromptAction(), bell, title, m.startQueued(false), m.refreshReasoning(""))
 	case compactDoneMsg:
 		return m, m.compactDone(msg)
 	case sessionTitleMsg:
 		return m, m.sessionTitleDone(msg)
-	case reasoningCheckedMsg:
-		return m, m.reasoningChecked(msg)
+	case reasoningUpdatedMsg:
+		if m.reasoningJobs[msg.previous.ConnID] == msg.job {
+			m.reasoningUpdated(msg)
+		}
+		return m, nil
+	case reasoningDoneMsg:
+		m.reasoningDone(msg)
+		return m, nil
 	case sessionConnectedMsg:
 		return m, m.sessionConnected(msg)
 	case workingMsg:

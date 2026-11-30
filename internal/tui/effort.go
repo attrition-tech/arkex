@@ -2,7 +2,8 @@ package tui
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -44,9 +45,8 @@ func effortItems(m *model) []paletteItem {
 			items[i].hint = "selected"
 		}
 	}
-	if ref.Conn.Kind != config.KindSubscription &&
-		(ref.Conn.API == "" || ref.Conn.API == config.APIOpenAICompat) {
-		items = append(items, paletteItem{title: "Check reasoning…", detail: "Test this model's accepted request settings", action: func(m *model) tea.Cmd { return m.confirmReasoningCheck() }})
+	if m.reasoningJobs[ref.ConnID] != nil {
+		items[0].detail = "Discovering options automatically · keep chatting"
 	}
 	if m.running {
 		items[0].detail = "Stop the current run before changing reasoning."
@@ -77,102 +77,143 @@ func (m *model) setEffort(level string) {
 	m.refresh()
 }
 
-func (m *model) confirmReasoningCheck() tea.Cmd {
-	if m.running || m.connection.Agent == nil || m.connection.Agent.Model == nil {
-		return m.openPaletteSub("Reasoning check unavailable", []paletteItem{
-			{title: "Use an idle, connected model first", action: func(m *model) tea.Cmd { return m.closePalette() }},
-		})
+type reasoningJob struct{ cancel context.CancelFunc }
+
+type reasoningUpdatedMsg struct {
+	job      *reasoningJob
+	previous config.ModelRef
+	model    config.Model
+}
+
+type reasoningDoneMsg struct {
+	id      string
+	job     *reasoningJob
+	updates []reasoningUpdatedMsg
+	err     error
+}
+
+// An empty id refreshes the active connection. Saving another connection
+// passes its id explicitly, so discovery covers all its models, not just the
+// one currently selected. The worker only touches snapshots and the config.
+func (m *model) refreshReasoning(id string) tea.Cmd {
+	if id == "" && m.connection.Agent != nil && m.connection.Agent.Model != nil {
+		if m.connection.Agent.Model.Ref.Conn.Kind == config.KindSubscription {
+			return nil
+		}
+		id = m.connection.Agent.Model.Ref.ConnID
 	}
-	return m.openPaletteSub("Check reasoning · "+m.connection.Agent.Model.Ref.String(), []paletteItem{
-		{title: "Cancel", action: func(m *model) tea.Cmd { return m.closePalette() }},
-		{title: "Run check", hint: "may incur cost", detail: fmt.Sprintf("Up to %d synthetic requests", provider.ReasoningCheckMaxRequests), action: func(m *model) tea.Cmd { return m.startReasoningCheck() }},
-		{title: "64 output tokens requested each"},
-		{title: "3 min total · 15 s per request"},
-		{title: "No history, attachments or tools"},
-		{title: "Acceptance, not reasoning proof"},
+	if id == "" || m.o.ConfigPath == "" || m.reasoningJobs[id] != nil {
+		return nil
+	}
+	if m.reasoningJobs == nil {
+		m.reasoningJobs = map[string]*reasoningJob{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	job := &reasoningJob{cancel: cancel}
+	m.reasoningJobs[id] = job
+	path, send := m.o.ConfigPath, m.send
+	return func() tea.Msg {
+		defer cancel()
+		var updates []reasoningUpdatedMsg
+		err := provider.RefreshReasoning(ctx, path, id, "", func(ref config.ModelRef, md config.Model) {
+			msg := reasoningUpdatedMsg{job: job, previous: ref, model: md}
+			updates = append(updates, msg)
+			if send != nil {
+				send(msg)
+			}
+		})
+		return reasoningDoneMsg{id: id, job: job, updates: updates, err: err}
+	}
+}
+
+func (m *model) cancelReasoning(id string) {
+	if job := m.reasoningJobs[id]; job != nil {
+		job.cancel()
+		delete(m.reasoningJobs, id)
+	}
+	m.pendingReasoning = slices.DeleteFunc(m.pendingReasoning, func(msg reasoningUpdatedMsg) bool {
+		return msg.previous.ConnID == id
 	})
 }
 
-type reasoningCheckedMsg struct {
-	owner  *palette
-	model  *provider.Model
-	ref    config.ModelRef
-	result provider.CheckedReasoning
-	err    error
-}
-
-func (m *model) startReasoningCheck() tea.Cmd {
-	if m.running || m.connection.Agent == nil || m.connection.Agent.Model == nil {
-		return m.confirmReasoningCheck()
+func (m *model) reasoningUpdated(msg reasoningUpdatedMsg) {
+	if m.running {
+		m.pendingReasoning = append(m.pendingReasoning, msg)
+		return
+	}
+	if m.connection.Agent == nil || m.connection.Agent.Model == nil {
+		return
 	}
 	mdl := m.connection.Agent.Model
-	ref := mdl.Ref
-	cmd := m.openPaletteSub("Checking reasoning · esc cancels", []paletteItem{
-		{title: "Cancel check", action: func(m *model) tea.Cmd { return m.closePalette() }},
-		{title: "Testing " + ref.String()},
-		{title: "3 min max · settings unchanged"},
-	})
+	if mdl.Ref.String() != msg.previous.String() {
+		return
+	}
+	previous, current := msg.previous.Conn, mdl.Ref.Conn
+	previous.Models, current.Models = nil, nil
+	if !reflect.DeepEqual(previous, current) || !reflect.DeepEqual(msg.previous.Model.Compat.ExtraBody, mdl.Ref.Model.Compat.ExtraBody) {
+		return // reconnect before applying metadata from different request settings
+	}
+	next := *mdl
+	// Keep context limits learned by the active agent while discovery ran.
+	next.Ref.Model.ReasoningLevels = msg.model.ReasoningLevels
+	next.Ref.Model.ReasoningDefault = msg.model.ReasoningDefault
+	next.Ref.Model.ReasoningChecked = msg.model.ReasoningChecked
+	next.Ref.Model.ReasoningRefreshAfter = msg.model.ReasoningRefreshAfter
+	next.Ref.Model.ReasoningFingerprint = msg.model.ReasoningFingerprint
+	next.Ref.Model.Compat.Thinking = msg.model.Compat.Thinking
+	if err := next.SetThinking(mdl.Ref.Thinking); err != nil {
+		if err := next.SetThinking(""); err != nil {
+			return
+		}
+		m.flash("Previous effort is no longer available · using provider default")
+	}
+	changed := next.Ref.Thinking != mdl.Ref.Thinking
+	mdl.Ref, mdl.Opts = next.Ref, next.Opts
+	if changed {
+		m.connection.Name = next.Ref.String()
+		m.saveSession()
+	}
+	m.refreshEffortPalette()
+	m.refresh()
+}
+
+func (m *model) finishPendingReasoning() {
+	updates := m.pendingReasoning
+	m.pendingReasoning = nil
+	for _, msg := range updates {
+		m.reasoningUpdated(msg)
+	}
+}
+
+func (m *model) reasoningDone(msg reasoningDoneMsg) {
+	if m.reasoningJobs[msg.id] != msg.job {
+		return
+	}
+	delete(m.reasoningJobs, msg.id)
+	for _, update := range msg.updates {
+		m.reasoningUpdated(update)
+	}
+	if msg.err != nil && !errors.Is(msg.err, context.Canceled) {
+		m.flash("Reasoning discovery unavailable · kept settings; will retry automatically")
+	}
+	m.refreshEffortPalette()
+}
+
+func (m *model) refreshEffortPalette() {
+	if m.pal == nil || m.pal.level().title != "Reasoning effort" {
+		return
+	}
 	p := m.pal
-	ctx, cancel := context.WithCancel(context.Background())
-	p.busy, p.cancel = true, cancel
-	p.input.Blur()
-	return tea.Batch(cmd, func() tea.Msg {
-		defer cancel()
-		result, err := provider.CheckReasoning(ctx, ref, nil)
-		return reasoningCheckedMsg{owner: p, model: mdl, ref: ref, result: result, err: err}
-	})
-}
-
-func (m *model) reasoningChecked(msg reasoningCheckedMsg) tea.Cmd {
-	if m.pal != msg.owner || m.running || m.connection.Agent == nil || m.connection.Agent.Model != msg.model {
-		return nil // cancelled, superseded, or a different model/session
+	selected := ""
+	if p.sel < len(p.view) {
+		selected = p.view[p.sel].cmd
 	}
-	items := []paletteItem{{title: "Keep current settings", action: func(m *model) tea.Cmd { return m.closePalette() }}}
-	if msg.err != nil {
-		items = append(items, paletteItem{title: "Check stopped · settings unchanged", detail: msg.err.Error()})
-	} else if len(msg.result.Levels) == 0 {
-		items = append(items,
-			paletteItem{title: "Inconclusive · settings unchanged", detail: "No controls passed validation"},
-			paletteItem{title: "Success alone proves no support"},
-		)
-	} else {
-		items = append(items,
-			paletteItem{title: "Accepted by server", detail: strings.Join(msg.result.Levels, " · ")},
-			paletteItem{title: "Format: " + string(msg.result.Protocol)},
-			paletteItem{title: "Not proof of reasoning behavior"},
-			paletteItem{title: "Use these options for this model", detail: "Replaces controls · use Default", action: func(m *model) tea.Cmd { return m.useCheckedReasoning(msg) }},
-		)
-	}
-	return m.openPaletteSub("Reasoning check result", items)
-}
-
-func (m *model) useCheckedReasoning(msg reasoningCheckedMsg) tea.Cmd {
-	if m.running || m.connection.Agent == nil || m.connection.Agent.Model != msg.model {
-		return m.closePalette()
-	}
-	next := *msg.model
-	next.Ref.Model.ReasoningLevels = slices.Clone(msg.result.Levels)
-	next.Ref.Model.ReasoningChecked = true
-	if next.Ref.Compat().Thinking != msg.result.Protocol || !slices.Contains(msg.result.Levels, next.Ref.Model.ReasoningDefault) {
-		next.Ref.Model.ReasoningDefault = "" // the check does not discover defaults
-	}
-	next.Ref.Model.Compat.Thinking = msg.result.Protocol
-	next.Ref.Conn.Models = slices.Clone(next.Ref.Conn.Models)
-	for i, md := range next.Ref.Conn.Models {
-		if md.ID == next.Ref.Model.ID {
-			next.Ref.Conn.Models[i] = next.Ref.Model
+	p.levels[len(p.levels)-1].items = effortItems(m)
+	p.filter()
+	p.sel = 0
+	for i, item := range p.view {
+		if item.cmd == selected {
+			p.sel = i
 		}
 	}
-	if err := next.SetThinking(""); err != nil {
-		return m.sessionError(err)
-	}
-	if err := config.SaveCheckedReasoning(m.o.ConfigPath, msg.ref, next.Ref.Model); err != nil {
-		return m.sessionError(err)
-	}
-	msg.model.Ref, msg.model.Opts = next.Ref, next.Opts
-	m.connection.Name = next.Ref.String()
-	m.saveSession()
-	m.refresh()
-	m.flash("checked reasoning saved · Default applies to the next request")
-	return m.openPaletteSub("Reasoning effort", effortItems(m))
 }

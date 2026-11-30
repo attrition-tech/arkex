@@ -345,6 +345,7 @@ func (m *model) toggleRow(r row) {
 	if disabled {
 		verb = "enabled"
 	}
+	m.cancelReasoning(r.provID)
 	m.afterEdit(config.SetDisabled(m.o.ConfigPath, r.provID, modelID, !disabled), verb+" "+r.selector(), r.selector())
 }
 
@@ -388,6 +389,7 @@ func (m *model) panelAction(id string) tea.Cmd {
 		}
 	case "delete-yes":
 		r := p.delTarget
+		m.cancelReasoning(r.provID)
 		p.mode = pmList
 		var err error
 		if r.model == nil {
@@ -459,6 +461,7 @@ func (m *model) openAdd() tea.Cmd {
 	f.add(choiceField("kind", "Kind", kindOptions, 0))
 	f.add(choiceField("service", "Service", nil, 0)).gap = true
 	f.add(noteField(subscriptionNote)).id = "subnote"
+	f.add(noteField("Adds all models; reasoning options are discovered automatically.\nChecks send small test requests; provider charges may apply.")).id = "discovernote"
 	f.add(textField("name", "Name", "", "short id, used as name/model")).gap = true
 	f.add(textField("url", "Base URL", "", "https://your-server.example/v1")).gap = true
 	key := f.add(secretField("key", "API key", "", "if required by your server"))
@@ -468,7 +471,7 @@ func (m *model) openAdd() tea.Cmd {
 	enabled.gap, enabled.help = true, "disabled connections stay in the list but are hidden from the model picker"
 	models := f.add(textField("models", "Models", "", "model ids, comma separated"))
 	models.hidden, models.gap = true, true
-	fetch := f.add(buttonField("fetch", "Fetch models →"))
+	fetch := f.add(buttonField("fetch", "Add connection →"))
 	fetch.gap, fetch.primary = true, true
 	login := f.add(buttonField("login", "Continue with ChatGPT →"))
 	login.gap, login.primary = true, true
@@ -511,6 +514,7 @@ func (p *modelsPanel) setKind(i int) {
 	}
 	f.get("login").hidden = !sub
 	f.get("subnote").hidden = !sub
+	f.get("discovernote").hidden = sub
 	if sub {
 		// Sign-in replaces the hand-typed model list.
 		f.get("models").hidden, f.get("save").hidden = true, true
@@ -1064,11 +1068,20 @@ func (m *model) saveDraft(ids []string) tea.Cmd {
 	p.form = nil
 	p.mode = pmList
 	m.afterEdit(err, done, p.draftID)
+	id := p.draftID
+	var discover tea.Cmd
+	if err == nil {
+		m.cancelReasoning(p.editID)
+		m.cancelReasoning(id)
+		if d.Kind != config.KindSubscription {
+			discover = m.refreshReasoning(id)
+		}
+	}
 	p.draft, p.draftID, p.editID, p.draftAuthID = config.Connection{}, "", "", ""
 	if err != nil || !adding || m.connection.Agent != nil || first == "" || d.Disabled {
-		return nil
+		return discover
 	}
-	return m.connect(first, false)
+	return tea.Batch(m.connect(first, false), discover)
 }
 
 // ---- picker ----
@@ -1293,6 +1306,9 @@ func (m *model) panelMsg(msg tea.Msg) (tea.Cmd, bool) {
 			}
 			return nil, true
 		}
+		if p.draft.Kind != config.KindSubscription && p.editID == "" {
+			return m.saveDraft(msg.ids), true
+		}
 		return m.openPick(msg.ids), true
 
 	case connectedMsg:
@@ -1348,6 +1364,7 @@ func (m *model) panelMsg(msg tea.Msg) (tea.Cmd, bool) {
 				m.flash(text)
 				m.refresh()
 			}
+			return m.refreshReasoning(id), true
 		}
 		return nil, true
 	}

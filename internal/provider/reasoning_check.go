@@ -25,7 +25,7 @@ type CheckedReasoning struct {
 	Levels   []string
 }
 
-// CheckReasoning is an opt-in, tool-free check for one Chat Completions model.
+// CheckReasoning is a tool-free check for one Chat Completions model.
 // It never sends conversation data or edits configuration. The current format
 // is tried first, then other formats Arkex can send. Effort controls take
 // precedence over a toggle-only result. No HTTP failure triggers a retry.
@@ -139,6 +139,12 @@ func reasoningCheckGroups(protocol config.Thinking) []reasoningCheckGroup {
 
 type reasoningCheckResponse struct{ accepted, rejected bool }
 
+type reasoningHTTPError int
+
+func (e reasoningHTTPError) Error() string {
+	return fmt.Sprintf("reasoning check stopped: HTTP %d; settings unchanged", e)
+}
+
 func reasoningCheckRequest(ctx context.Context, mdl *Model, compat config.Compat, level, invalidField string) (reasoningCheckResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -193,7 +199,7 @@ func reasoningCheckRequest(ctx context.Context, mdl *Model, compat config.Compat
 				}
 				return reasoningCheckResponse{}, nil
 			}
-			return reasoningCheckResponse{}, fmt.Errorf("reasoning check stopped: HTTP %d; settings unchanged", pe.StatusCode)
+			return reasoningCheckResponse{}, reasoningHTTPError(pe.StatusCode)
 		}
 		return reasoningCheckResponse{}, errors.New("reasoning check request failed or returned an invalid completion; settings unchanged")
 	}

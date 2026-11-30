@@ -142,11 +142,11 @@ func SetContextWindow(path, provID, modelID string, tokens int) error {
 	})
 }
 
-// SaveCheckedReasoning changes only the selected model's reasoning metadata
+// SaveReasoning changes only the selected model's reasoning metadata
 // and format, preserving unknown keys. Connection settings and the selected
 // controls must still match the check's snapshot. Other model metadata, such
 // as a learned context limit, is not overwritten or treated as a conflict.
-func SaveCheckedReasoning(path string, previous ModelRef, checked Model) error {
+func SaveReasoning(path string, previous ModelRef, checked Model) error {
 	return edit(path, func(root map[string]any) error {
 		b, err := json.Marshal(connections(root)[previous.ConnID])
 		if err != nil {
@@ -159,19 +159,21 @@ func SaveCheckedReasoning(path string, previous ModelRef, checked Model) error {
 		currentModels, previousConn := current.Models, previous.Conn
 		current.Models, previousConn.Models = nil, nil
 		if !reflect.DeepEqual(current, previousConn) {
-			return errors.New("connection changed; reconnect and check again")
+			return errors.New("connection changed during reasoning discovery")
 		}
 		for _, md := range currentModels {
 			if md.ID == previous.Model.ID && (md.Disabled != previous.Model.Disabled ||
 				!reflect.DeepEqual(md.Compat, previous.Model.Compat) ||
 				!reflect.DeepEqual(md.ReasoningLevels, previous.Model.ReasoningLevels) ||
-				md.ReasoningDefault != previous.Model.ReasoningDefault || md.ReasoningChecked != previous.Model.ReasoningChecked) {
-				return errors.New("model controls changed; reconnect and check again")
+				md.ReasoningDefault != previous.Model.ReasoningDefault || md.ReasoningChecked != previous.Model.ReasoningChecked ||
+				md.ReasoningRefreshAfter != previous.Model.ReasoningRefreshAfter || md.ReasoningFingerprint != previous.Model.ReasoningFingerprint) {
+				return errors.New("model controls changed during reasoning discovery")
 			}
 		}
 		return withModel(root, path, previous.ConnID, previous.Model.ID, func(models []any, i int) []any {
 			m := models[i].(map[string]any)
-			m["reasoningLevels"], m["reasoningChecked"] = checked.ReasoningLevels, true
+			m["reasoningLevels"], m["reasoningChecked"] = checked.ReasoningLevels, checked.ReasoningChecked
+			m["reasoningRefreshAfter"], m["reasoningFingerprint"] = checked.ReasoningRefreshAfter, checked.ReasoningFingerprint
 			if checked.ReasoningDefault == "" {
 				delete(m, "reasoningDefault")
 			} else {

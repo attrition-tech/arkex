@@ -82,7 +82,7 @@ func (m *model) sessionConnected(msg sessionConnectedMsg) tea.Cmd {
 		m.renderWelcome()
 		m.refresh()
 	}
-	return cmd
+	return tea.Batch(cmd, m.refreshReasoning(""))
 }
 
 func (m *model) chooseSessionModel(s *session.Session, err error) tea.Cmd {

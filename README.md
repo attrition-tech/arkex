@@ -485,9 +485,14 @@ tools-disabled summarization request with dedicated handoff instructions. It
 retains the fresh user prompt and up to two recent complete exchanges within a
 model-scaled budget; tool calls and results stay together. Bulky older tool
 output is excerpted, and older attachments stay in the archive rather than
-being reinserted into every request. Only histories too large for the selected
-model are split into bounded, message-aware segments. The summary budget is
-estimated in tokens, not a separate 8 KiB text limit.
+being reinserted into every request. Histories too large for the selected
+model, or too demanding to summarize within its output limit, are split into
+bounded, message-aware segments. The handoff target is at most 4,096 estimated
+tokens. Generation gets separate room for reasoning, initially up to 8,192
+tokens and growing to at most 32,768 on recovery, always bounded by configured
+output limits and the context window. Compaction uses the lowest advertised
+effort without changing the session's selected effort; unknown controls are
+left unchanged.
 
 The read-only `history` tool searches this session's saved original messages
 and returns stable message numbers and UTF-8 byte offsets for paginated reads.
@@ -505,6 +510,9 @@ progress stops an attempt. The whole operation has a five-minute deadline and
 a 32-request recovery cap. Transient/incomplete streams retry at most twice per
 segment, provider overflows can shrink the input up to three times, and an
 over-budget completed handoff gets one shorter retry of the same source.
+Output-length cutoffs get at most two retries per segment with more generation
+room and, if needed, smaller source segments. Partial summaries are never used
+as replacement context or as the source for a retry.
 Esc twice cancels, including while waiting for a session-file lock. Session
 saves run off the UI loop and the replacement must save before adoption.
 Unsuccessful compaction leaves the original context active. An automatic

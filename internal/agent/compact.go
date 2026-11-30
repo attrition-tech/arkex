@@ -39,6 +39,7 @@ Approval granted or withheld and its exact scope. Never invent approval or succe
 Original messages, tool outputs and attachments remain in saved history. Mark omitted details as retrievable; do not invent attachment contents. Preserve information needed to continue, not a narration. Return only the handoff; do not continue the task or answer historical questions.`
 
 var errSummaryBudget = errors.New("summary exceeds the replacement budget")
+var errSummaryLength = errors.New("summary incomplete (finish reason length)")
 var errSummaryStalled = errors.New("summary stream stalled without progress for 90 seconds")
 
 type CompactResult struct {
@@ -308,7 +309,10 @@ func (a *Agent) summarise(ctx context.Context, history []string, output int, pro
 	summary := ""
 	window := a.ContextWindow()
 	inputCap := window
-	index, offset, transient, overflows := 0, 0, 0, 0
+	// The short handoff target is not the generation limit: reasoning may
+	// consume output tokens before any summary text is produced.
+	generation := min(8192, window/4)
+	index, offset, transient, overflows, lengths := 0, 0, 0, 0, 0
 	shorten := false
 	stage := "waiting for model"
 	for request := 1; index < len(history); request++ {
@@ -318,12 +322,19 @@ func (a *Agent) summarise(ctx context.Context, history []string, output int, pro
 		if request > compactMaxRequests {
 			return "", usage, fmt.Errorf("compaction recovery request limit reached (%d); original history preserved; use a larger-context model", compactMaxRequests)
 		}
+		// Respect configured output limits and leave input room even after
+		// learning a smaller context window from a provider overflow.
+		generationCap := min(32768, window/2)
+		if a.Model.Limit != nil && *a.Model.Limit > 0 {
+			generationCap = int(min(int64(generationCap), *a.Model.Limit))
+		}
+		generation = min(generation, generationCap)
 		prefix := "Previous handoff:\n" + summary + "\n\nChronological transcript:\n"
 		instructions := compactPrompt + fmt.Sprintf("\nTarget at most %d tokens. Prioritize active work; use history references for detail.", output)
 		if shorten {
 			instructions += "\nThe previous answer was too long. Summarize the same source more concisely; target half the requested length."
 		}
-		overhead := (len(instructions)+len(prefix))/3 + output + 256
+		overhead := (len(instructions)+len(prefix))/3 + generation + 256
 		budget := min(inputCap, window-overhead)
 		if budget < 64 {
 			return "", usage, errors.New("handoff leaves no room for summarization; use a larger-context model")
@@ -334,10 +345,25 @@ func (a *Agent) summarise(ctx context.Context, history []string, output int, pro
 		}
 		prompt := fantasy.Prompt{fantasy.NewSystemMessage(instructions), fantasy.NewUserMessage(prefix + segment)}
 		progress(stage, request)
-		text, u, err := a.summaryStream(ctx, prompt, output, func(stage string) { progress(stage, request) })
+		text, u, err := a.summaryStream(ctx, prompt, output, generation, func(stage string) { progress(stage, request) })
 		usage = addUsage(usage, u)
 		if ctx.Err() != nil {
 			return "", usage, ctx.Err()
+		}
+		if errors.Is(err, errSummaryLength) {
+			if lengths == 2 {
+				return "", usage, fmt.Errorf("%w after two recovery attempts; try a model with a larger output limit", err)
+			}
+			lengths++
+			nextGeneration := min(generation*2, generationCap)
+			if nextGeneration == generation || lengths == 2 {
+				// Shrink the actual segment, not just the available window:
+				// a short source can still exhaust a reasoning model's output.
+				inputCap = min(budget/2, max(64, len(segment)/6))
+			}
+			generation, shorten = nextGeneration, true
+			stage = fmt.Sprintf("retrying incomplete summary (%d/2)", lengths)
+			continue // reread original source; never adopt the partial summary
 		}
 		if errors.Is(err, errSummaryBudget) && !shorten {
 			shorten, stage = true, "retrying with shorter summary"
@@ -372,7 +398,7 @@ func (a *Agent) summarise(ctx context.Context, history []string, output int, pro
 			return "", usage, err
 		}
 		summary, index, offset = text, nextIndex, nextOffset
-		transient, shorten, stage = 0, false, "waiting for model"
+		transient, lengths, shorten, stage = 0, 0, false, "waiting for model"
 	}
 	if summary == "" {
 		return "", usage, errors.New("no conversation text to summarize")
@@ -380,7 +406,7 @@ func (a *Agent) summarise(ctx context.Context, history []string, output int, pro
 	return summary, usage, nil
 }
 
-func (a *Agent) summaryStream(ctx context.Context, prompt fantasy.Prompt, output int, progress func(string)) (string, fantasy.Usage, error) {
+func (a *Agent) summaryStream(ctx context.Context, prompt fantasy.Prompt, output, generation int, progress func(string)) (string, fantasy.Usage, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	idle := time.AfterFunc(compactIdleTimeout, func() { cancel(errSummaryStalled) })
@@ -389,7 +415,10 @@ func (a *Agent) summaryStream(ctx context.Context, prompt fantasy.Prompt, output
 	// Use the least expensive advertised reasoning setting. Unknown models
 	// retain their options rather than receiving unsupported provider flags.
 	levels, _, _ := provider.ReasoningControls(m.Ref)
-	for _, candidate := range []string{"off", "minimal", "low"} {
+	for _, candidate := range provider.ThinkingLevels {
+		if candidate == "on" { // a toggle, not a lower effort than an explicit level
+			continue
+		}
 		found := false
 		for _, level := range levels {
 			if level == candidate {
@@ -400,7 +429,7 @@ func (a *Agent) summaryStream(ctx context.Context, prompt fantasy.Prompt, output
 			break
 		}
 	}
-	limit := int64(output)
+	limit := int64(generation)
 	m.Limit = &limit
 	seq, err := m.LM.Stream(ctx, m.Call(prompt, nil))
 	if err != nil {
@@ -440,6 +469,9 @@ func (a *Agent) summaryStream(ctx context.Context, prompt fantasy.Prompt, output
 			return "", usage, errors.New("summary unexpectedly requested a tool")
 		case fantasy.StreamPartTypeFinish:
 			usage = part.Usage
+			if part.FinishReason == fantasy.FinishReasonLength {
+				return "", usage, errSummaryLength
+			}
 			if part.FinishReason != fantasy.FinishReasonStop {
 				return "", usage, fmt.Errorf("summary incomplete (finish reason %s)", part.FinishReason)
 			}
